@@ -59,7 +59,7 @@ impl Server {
                     return Err(e.into());
                 }
             };
-            //info!("Connection established!");
+            stream.set_nodelay(true).ok();
             
             let router = Arc::clone(&self.router);
             tokio::spawn(Self::handle_connection(stream, router));
@@ -82,11 +82,13 @@ impl Server {
     }
 
     async fn process(req: Request<Incoming>, router_ptr: Arc<RwLock<Router>>) -> Response<Full<Bytes>> {
-        let router = router_ptr.read().await;
         let key = format!("{} {} HTTP/1.1", req.method(), req.uri().path());
-        info!("routing: {}", key);
 
-        let handler = router.get(&key);
+        let handler = {
+            let router = router_ptr.read().await;
+            router.get(&key)
+        };
+
         handler(req).await
     }
 }

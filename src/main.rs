@@ -2,7 +2,12 @@ use std::{path::Path, time::Duration};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{Request, Response, body::Incoming};
+use std::sync::LazyLock;
 use tokio::{fs::File, io::AsyncReadExt};
+
+static INDEX_HTML: LazyLock<Bytes> = LazyLock::new(|| {
+    Bytes::from(include_str!("../html/a.html"))
+});
 use tracing::{Level, error, info};
 
 use crate::server::Server;
@@ -23,7 +28,7 @@ async fn main() {
     let time_offset = time::UtcOffset::current_local_offset().unwrap_or_else(|_| time::UtcOffset::UTC);
     let timer = tracing_subscriber::fmt::time::OffsetTime::new(time_offset, time_fmt);
     tracing_subscriber::fmt()
-        .with_max_level(Level::DEBUG)
+        .with_max_level(Level::ERROR)
         .with_timer(timer)
         .init();
 
@@ -61,20 +66,18 @@ async fn main() {
 }
 
 async fn handle_get(_req: Request<Incoming>) -> Response<Full<Bytes>> {
-    let contents = include_str!("../html/a.html");
     Response::builder()
         .status(200)
-        .header("Content-Length", contents.len())
-        .body(Full::new(Bytes::from(contents)))
+        .header("Content-Length", INDEX_HTML.len())
+        .body(Full::new(INDEX_HTML.clone()))
         .unwrap()
 }
 
 async fn handle_sleep(_req: Request<Incoming>) -> Response<Full<Bytes>> {
     tokio::time::sleep(Duration::from_secs(5)).await;
-    let contents = include_str!("../html/a.html");
     Response::builder()
         .status(200)
-        .header("Content-Length", contents.len())
-        .body(Full::new(Bytes::from(contents)))
+        .header("Content-Length", INDEX_HTML.len())
+        .body(Full::new(INDEX_HTML.clone()))
         .unwrap()
 }

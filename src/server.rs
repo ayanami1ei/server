@@ -1,18 +1,17 @@
-use futures::{SinkExt, StreamExt};
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::{body::Incoming, Request, Response};
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
-use tokio_util::bytes::BytesMut;
-use tokio_util::codec::{Framed, LengthDelimitedCodec};
-use tracing::info;
+use tracing::{error, info};
 use std::sync::Arc;
-use tokio::sync::{RwLock, mpsc};
-use tokio::{
-    net::{TcpListener, TcpStream},
-};
-
+use tokio::sync::RwLock;
+use tokio::net::{TcpListener, TcpStream};
 
 use anyhow::{Error, anyhow};
 
-use crate::{http_parse::http::Http, router::Router};
+use crate::router::Router;
 
 #[derive(Serialize, Deserialize)]
 pub struct Server {
@@ -40,14 +39,6 @@ impl Server {
         Ok(res)
     }
 
-    /*pub fn new() -> Result<Self, Error> {
-        Ok(Self {
-            ip: "127.0.0.1".to_string(),
-            port: 0,
-            router: Arc::new(RwLock::new(Router::new())),
-        })
-    }*/
-
     pub async fn start(&self) -> Result<(), Error> {
         let addr = format!("{}:{}", self.ip, self.port);
         let listener = match TcpListener::bind(addr).await {
@@ -58,9 +49,17 @@ impl Server {
             }
         };
 
+        info!("server started in {}:{}", self.ip, self.port);
+
         loop {
-            let (stream, _) = listener.accept().await?;
-            info!("Connection established!");
+            let (stream, _) = match listener.accept().await{
+                Ok(x)=>x,
+                Err(e)=>{
+                    error!(?e, "accept failed");
+                    return Err(e.into());
+                }
+            };
+            //info!("Connection established!");
             
             let router = Arc::clone(&self.router);
             tokio::spawn(Self::handle_connection(stream, router));
@@ -68,35 +67,26 @@ impl Server {
     }
 
     async fn handle_connection(stream: TcpStream, router: Arc<RwLock<Router>>) {
-        let (read, write)=stream.into_split();
-        let (tx, mut rx)=mpsc::unbounded_channel();
-
-        tokio::spawn(async move{
-            let mut framed=Framed::new(write, LengthDelimitedCodec::new());
-            while let Some(data)=rx.recv().await{
-                framed.send(data).await.unwrap();
-            }
-        });
-
-        tokio::spawn(async move{
-            let mut framed=Framed::new(read, LengthDelimitedCodec::new());
-            while let Some(Ok(msg))=framed.next().await{
-                let tx=tx.clone();
-                let value = router.clone();
-                tokio::spawn(async move{
-                    let resp=Self::process(&msg, value.clone()).await;
-                    let _ =tx.send(resp.into());
-                });
-            }
-        });
+        let io = TokioIo::new(stream);
+        if let Err(e) = hyper::server::conn::http1::Builder::new()
+            .serve_connection(io, service_fn(move |req| {
+                let router = router.clone();
+                async move {
+                    Ok::<_, hyper::Error>(Self::process(req, router).await)
+                }
+            }))
+            .await
+        {
+            error!(?e, "connection error");
+        }
     }
 
-    async fn process(msg: &BytesMut, router_ptr:Arc<RwLock<Router>>)->String{
-        let router=router_ptr.blocking_read();
-        let str=String::from_utf8_lossy(msg);
-        let http=str.parse::<Http>().unwrap();
+    async fn process(req: Request<Incoming>, router_ptr: Arc<RwLock<Router>>) -> Response<Full<Bytes>> {
+        let router = router_ptr.read().await;
+        let key = format!("{} {} HTTP/1.1", req.method(), req.uri().path());
+        info!("routing: {}", key);
 
-        let func=router.get(&http.get_require_line()).unwrap();
-        func().await
+        let handler = router.get(&key);
+        handler(req).await
     }
 }

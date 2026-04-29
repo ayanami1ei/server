@@ -1,18 +1,36 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
+use bytes::Bytes;
+
 use futures::future::BoxFuture;
 use futures::FutureExt;
+use http_body_util::Full;
+use hyper::{Request, Response};
+use hyper::body::Incoming;
 
-use anyhow::Error;
+pub trait HandlerFn: Fn(Request<Incoming>) -> BoxFuture<'static, Response<Full<Bytes>>> + Send + Sync + 'static {}
+
+impl<T> HandlerFn for T
+where
+    T: Fn(Request<Incoming>) -> BoxFuture<'static, Response<Full<Bytes>>> + Send + Sync + 'static,
+{}
 
 #[derive(Default)]
 pub struct Router{
-    map: HashMap<String, Arc<dyn Fn() -> BoxFuture<'static, String> + Send + Sync + 'static>>,
+    map: HashMap<String, Arc<dyn HandlerFn>>,
     http_version:String,
 }
 
-pub fn not_found() -> BoxFuture<'static, String>{
-    async move { "404 Not Found".to_string() }.boxed()
+fn not_found(_req: Request<Incoming>) -> BoxFuture<'static, Response<Full<Bytes>>> {
+    async move {
+        Response::builder()
+            .status(404)
+            .header("Content-Length", "13")
+            .body(Full::new(Bytes::from("404 Not Found")))
+            .unwrap()
+    }
+    .boxed()
 }
 
 impl Router{
@@ -25,30 +43,25 @@ impl Router{
 
     pub fn add_get<F, Fut>(&mut self, uri: &str, func: F)
     where
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = String> + Send + 'static,
+        F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response<Full<Bytes>>> + Send + 'static,
     {
-        let key=format!("GET {} {}", uri, self.http_version);
-        let handler: Arc<dyn Fn() -> BoxFuture<'static, String> + Send + Sync> = Arc::new(move || func().boxed());
-        self.map.insert(key, handler);
+        let key = format!("GET {} {}", uri, self.http_version);
+        let wrapped = move |req: Request<Incoming>| func(req).boxed();
+        self.map.insert(key, Arc::new(wrapped));
     }
 
     pub fn add_post<F, Fut>(&mut self, uri: &str, func: F)
     where
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = String> + Send + 'static,
+        F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response<Full<Bytes>>> + Send + 'static,
     {
-        let key=format!("POST {} {}", uri, self.http_version);
-        let handler: Arc<dyn Fn() -> BoxFuture<'static, String> + Send + Sync> = Arc::new(move || func().boxed());
-        self.map.insert(key, handler);
+        let key = format!("POST {} {}", uri, self.http_version);
+        let wrapped = move |req: Request<Incoming>| func(req).boxed();
+        self.map.insert(key, Arc::new(wrapped));
     }
 
-    // 返回 Arc 克隆，避免引用临时值或悬空引用
-    pub fn get(&self, uri: &str) -> Result<Arc<dyn Fn() -> BoxFuture<'static, String> + Send + Sync + 'static>, Error> {
-        if let Some(h) = self.map.get(uri) {
-            Ok(h.clone())
-        } else {
-            Ok(Arc::new(|| not_found()))
-        }
+    pub fn get(&self, uri: &str) -> Arc<dyn HandlerFn> {
+        self.map.get(uri).cloned().unwrap_or_else(|| Arc::new(not_found))
     }
 }
